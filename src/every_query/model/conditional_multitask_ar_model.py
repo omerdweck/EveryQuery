@@ -92,6 +92,10 @@ class ConditionalMultitaskARModel(torch.nn.Module):
             re-verifies that the ontology at that path was built from *this* cohort, not merely one
             of the same width, and ``EQ_predict_multitask`` checks the inference cohort against it.
             ``None`` (pre-existing checkpoints) keeps the width-only checks.
+        mlp_dropout: Dropout probability applied to the output of every decoder layer's
+            feed-forward (MLP) block, before its residual add. ``LlamaMLP`` has no dropout of its own,
+            so this is applied through a forward hook and adds no parameters (checkpoints keep the
+            same keys). ``0.0`` (default) leaves the backbone exactly as before.
     """
 
     PRECISION_TO_MODEL_WEIGHTS_DTYPE: ClassVar[dict[str, torch.dtype]] = {
@@ -111,10 +115,13 @@ class ConditionalMultitaskARModel(torch.nn.Module):
         use_rope_time: bool = False,
         ontology_dir: str | None = None,
         cohort_vocab_fingerprint: str | None = None,
+        mlp_dropout: float = 0.0,
     ):
         super().__init__()
         if max_windows < 1:
             raise ValueError(f"max_windows must be at least 1, got {max_windows}")
+        if not 0.0 <= mlp_dropout < 1.0:
+            raise ValueError(f"mlp_dropout must be in [0, 1), got {mlp_dropout}")
 
         self.HF_model_config = LlamaConfig(**(config_overrides or {}))
         self.HF_model_config.use_cache = False
@@ -122,6 +129,11 @@ class ConditionalMultitaskARModel(torch.nn.Module):
         self.HF_model_config.output_attentions = False
         extra_kwargs = {"torch_dtype": self.PRECISION_TO_MODEL_WEIGHTS_DTYPE.get(precision)}
         self.HF_model = LlamaModel._from_config(self.HF_model_config, **extra_kwargs)
+
+        self.mlp_dropout = float(mlp_dropout)
+        if self.mlp_dropout > 0:
+            for layer in self.HF_model.layers:
+                layer.mlp.register_forward_hook(self._mlp_dropout_hook)
 
         H = self.HF_model_config.hidden_size
         self.start_duration_embed = MLP(layers=[1, 64, H], dropout_prob=0)
@@ -189,7 +201,12 @@ class ConditionalMultitaskARModel(torch.nn.Module):
             "use_rope_time": use_rope_time,
             "ontology_dir": ontology_dir,
             "cohort_vocab_fingerprint": cohort_vocab_fingerprint,
+            "mlp_dropout": self.mlp_dropout,
         }
+
+    def _mlp_dropout_hook(self, module: torch.nn.Module, args: tuple, output: torch.Tensor) -> torch.Tensor:
+        """Forward hook on each decoder layer's MLP: dropout on its output (training mode only)."""
+        return torch.nn.functional.dropout(output, p=self.mlp_dropout, training=module.training)
 
     @property
     def max_seq_len(self) -> int:
