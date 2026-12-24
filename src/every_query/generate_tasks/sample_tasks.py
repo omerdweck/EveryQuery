@@ -41,6 +41,7 @@ from pathlib import Path
 import hydra
 import numpy as np
 import polars as pl
+import pyarrow.parquet as pq
 from meds import DataSchema, death_code
 from omegaconf import DictConfig, ListConfig
 
@@ -678,10 +679,20 @@ def _atomic_write_parquet(df: pl.DataFrame, fp: Path) -> None:
     :func:`final_output_path`, the hidden ``.{shard}.parquet.tmp.*`` temp lands in the final-output
     split dir, not the artifacts root (which may be a different mount).  It is hidden and does not
     end in ``.parquet``, so a ``{split}/*.parquet`` glob of the final root never sees it.
+
+    Written with pyarrow, not ``df.write_parquet``: polars 1.40's streaming parquet sink intermittently
+    scrambles nested columns or panics (``bitmap/immutable.rs: offset + length <= self.length``) on
+    many-core nodes.  The file is read back and compared before it is published.
     """
     tmp = _unique_tmp_path(fp)
     try:
-        df.write_parquet(tmp)
+        for attempt in range(3):
+            pq.write_table(df.to_arrow(compat_level=pl.CompatLevel.oldest()), tmp, compression="zstd")
+            if pl.from_arrow(pq.read_table(tmp)).equals(df, null_equal=True):
+                break
+            logger.warning("%s: read-back differs from what was written (attempt %d)", fp, attempt + 1)
+        else:
+            raise OSError(f"{fp}: the written parquet does not read back as the data")
         os.replace(tmp, fp)
     except Exception:
         tmp.unlink(missing_ok=True)

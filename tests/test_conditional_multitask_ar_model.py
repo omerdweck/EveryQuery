@@ -831,3 +831,38 @@ def test_cohort_vocab_fingerprint_guards_the_ontology_and_round_trips(tmp_path):
     assert v_ext_swapped == v_ext
     with pytest.raises(ValueError, match=r"different codes\.parquet than this cohort"):
         ConditionalMultitaskLightningModule.load_from_checkpoint(str(ckpt))
+
+
+def test_pos_weight_weights_the_loss_and_shifts_returned_logits(tmp_path):
+    """``pos_weight_path``: the loss is the pos-weighted BCE of the raw logits; the returned (and
+    ``score_final_query``) logits subtract log(pos_weight); weight 1 everywhere == no weight."""
+    import numpy as np
+
+    batch = make_batch(q_mask=[[True, True, True], [True, True, False]])
+    plain = tiny_model()
+    loss0, out0 = plain(batch)
+    ones = tmp_path / "ones.npy"
+    np.save(ones, np.ones(VOCAB, np.float32))
+    loss1, out1 = tiny_model(pos_weight_path=str(ones))(batch)
+    torch.testing.assert_close(loss1, loss0)
+    torch.testing.assert_close(out1.logits, out0.logits)
+
+    w = np.ones(VOCAB, np.float32)
+    w[3:9] = 4.0
+    wp = tmp_path / "w.npy"
+    np.save(wp, w)
+    model = tiny_model(pos_weight_path=str(wp))
+    loss_w, out_w = model(batch)
+    wt = torch.as_tensor(w)
+    torch.testing.assert_close(out_w.logits, out0.logits - torch.log(wt))
+    raw = out0.logits
+    targets = model._widen_targets(batch.targets).float()
+    per = torch.nn.functional.binary_cross_entropy_with_logits(raw, targets, reduction="none", pos_weight=wt)
+    torch.testing.assert_close(loss_w, (per * out_w.valid_mask).sum() / out_w.valid_mask.sum())
+    scored = torch.tensor([4, 20], dtype=torch.long)
+    torch.testing.assert_close(model.score_final_query(batch, scored), _gather_final(out_w.logits, batch.q_mask, scored),
+                               atol=1e-5, rtol=1e-5)
+    assert model.hparams["pos_weight_path"] == str(wp)
+    np.save(wp, np.zeros(VOCAB, np.float32))
+    with pytest.raises(ValueError):
+        tiny_model(pos_weight_path=str(wp))

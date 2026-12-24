@@ -77,6 +77,8 @@ lightning_module:
     cohort_vocab_fingerprint: null
     # Dropout on each decoder layer's feed-forward (MLP) output. 0.0 = the backbone as before.
     mlp_dropout: 0.0
+    # Optional per-code positive weight in the loss: path to a (V,) float .npy; null = unweighted.
+    pos_weight_path: null
     config_overrides:
       hidden_size: 384
       num_hidden_layers: 12

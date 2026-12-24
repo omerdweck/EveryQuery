@@ -116,6 +116,7 @@ class ConditionalMultitaskARModel(torch.nn.Module):
         ontology_dir: str | None = None,
         cohort_vocab_fingerprint: str | None = None,
         mlp_dropout: float = 0.0,
+        pos_weight_path: str | None = None,
     ):
         super().__init__()
         if max_windows < 1:
@@ -153,6 +154,19 @@ class ConditionalMultitaskARModel(torch.nn.Module):
         self.block_pos_embed = torch.nn.Embedding(max_windows, H)
         # The optimizer's existing ``bias`` rule puts this parameter in the no-decay group.
         self.code_bias = torch.nn.Parameter(torch.full((self.HF_model_config.vocab_size,), -3.0))
+        # Optional per-code positive weight in the BCE (a ``(V,)`` float .npy, V = the target width).  The
+        # loss uses the raw logits; the returned logits subtract log(pos_weight), which undoes the
+        # weight's shift of the optimal logit, so predictions stay calibrated to the data.
+        self.pos_weight_path = pos_weight_path
+        if pos_weight_path is not None:
+            import numpy as np
+
+            pw = torch.as_tensor(np.load(pos_weight_path), dtype=torch.float32)
+            if pw.ndim != 1 or not bool((pw > 0).all()):
+                raise ValueError(f"pos_weight at {pos_weight_path} must be a 1-D array of positive weights")
+            self.register_buffer("pos_weight", pw)
+        else:
+            self.pos_weight = None
 
         _init_aux_embeddings(
             self.HF_model_config.initializer_range,
@@ -202,6 +216,7 @@ class ConditionalMultitaskARModel(torch.nn.Module):
             "ontology_dir": ontology_dir,
             "cohort_vocab_fingerprint": cohort_vocab_fingerprint,
             "mlp_dropout": self.mlp_dropout,
+            "pos_weight_path": pos_weight_path,
         }
 
     def _mlp_dropout_hook(self, module: torch.nn.Module, args: tuple, output: torch.Tensor) -> torch.Tensor:
@@ -463,10 +478,17 @@ class ConditionalMultitaskARModel(torch.nn.Module):
         vocab_not_pad = torch.arange(logits.shape[-1], device=device) != pad
         valid_mask = batch.q_mask.unsqueeze(-1) & vocab_not_pad.view(1, 1, -1)
         valid_mask = valid_mask.expand(B, n_windows, -1)
+        pos_weight = None
+        if self.pos_weight is not None:
+            if self.pos_weight.shape[0] != logits.shape[-1]:
+                raise ValueError(f"pos_weight has {self.pos_weight.shape[0]} entries, targets are {logits.shape[-1]} wide")
+            pos_weight = self.pos_weight.to(logits.device)
         per_element = torch.nn.functional.binary_cross_entropy_with_logits(
-            logits, targets.float(), reduction="none"
+            logits, targets.float(), reduction="none", pos_weight=pos_weight
         )
         loss = (per_element * valid_mask).sum() / valid_mask.sum().clamp_min(1)
+        if pos_weight is not None:
+            logits = logits - torch.log(pos_weight)
 
         return loss, ConditionalMultitaskOutput(
             last_hidden_state=None,
@@ -551,4 +573,10 @@ class ConditionalMultitaskARModel(torch.nn.Module):
         with torch.autocast(device_type=selected.device.type, enabled=False):
             rows = embedding_weight[scored_codes].float()
             logits = (selected.float() * rows).sum(dim=-1) + self.code_bias[scored_codes].float()
+        if self.pos_weight is not None:  # the same correction as ``forward``; codes beyond it: weight 1
+            pw = self.pos_weight.to(logits.device)
+            inside = scored_codes < pw.shape[0]
+            shift = torch.zeros_like(logits)
+            shift[inside] = torch.log(pw[scored_codes[inside]])
+            logits = logits - shift
         return logits
